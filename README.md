@@ -120,6 +120,8 @@ Build core tools with CMake: `cmake -B build && cmake --build build --config Rel
 
 - **k0u3h1k** ([@k0u3h1k](https://github.com/k0u3h1k)) — Performance optimizations, FSR 3 / FidelityFX FG replay engine, Reflex/Anti-Lag low-latency frame pacing, ANR Studio GUI, Universal Video Exporter, Mathematical Quality Evaluator, 1-Click Comparison Runner, Game Auto-Installer, comprehensive bug fixes, and CMake build system. See [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
+## Note the Mac Os Support isnt completed
+
 ## Citation
 
 ```bibtex
