@@ -485,8 +485,8 @@ bool Parser::ParseFrameHeader(BitReader& r, FrameHeader* hp, int temporal_id, in
                 slots_[i].valid = true;
                 slots_[i].order_hint = ref_order_hint;
                 slots_[i].frame_type = kKeyFrame;
-                slots_[i].frame_width = seq_.max_frame_width ? seq_.max_frame_width : 1920;
-                slots_[i].frame_height = seq_.max_frame_height ? seq_.max_frame_height : 1080;
+                slots_[i].frame_width = have_sequence_ ? s.width() : 1920;
+                slots_[i].frame_height = have_sequence_ ? s.height() : 1080;
                 slots_[i].render_width = slots_[i].frame_width;
                 slots_[i].render_height = slots_[i].frame_height;
                 slots_[i].upscaled_width = slots_[i].frame_width;

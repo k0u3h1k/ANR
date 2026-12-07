@@ -24,13 +24,6 @@ struct RawHeader {
 };
 static_assert(sizeof(RawHeader) == 32);
 
-// The UNORM steps of a layout's channels.
-void Steps(Layout layout, uint32_t steps[4]) {
-    const bool ten = layout == Layout::RGB10A2;
-    steps[0] = steps[1] = steps[2] = ten ? 1023 : 255;
-    steps[3] = ten ? 3 : 255;
-}
-
 // A texel's 4 channels as UNORM codes (not for FP16).
 inline void Codes(const uint8_t* texel, Layout layout, uint32_t c[4]) {
     if (layout == Layout::RGB10A2) {
