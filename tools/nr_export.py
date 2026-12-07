@@ -15,12 +15,23 @@ Supports single replay export, side-by-side comparison, and 10-bit HDR (BT.2020 
 import argparse
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+# DXGI formats whose .nrraw values are already display-encoded (sRGB / UNORM8) vs scene-linear FP16 / PQ10
+_DXGI_FP16 = {9, 10}
+_DXGI_RGB10A2 = {23, 24}
+_PQ_M1 = 0.1593017578125
+_PQ_M2 = 78.84375
+_PQ_C1 = 0.8359375
+_PQ_C2 = 18.8515625
+_PQ_C3 = 18.6875
 
 try:
     import numpy as np
@@ -37,7 +48,8 @@ def detect_gpu_vendor() -> Tuple[str, str]:
         if sys.platform == "win32":
             cmd = ["powershell", "-NoProfile", "-Command",
                    "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Caption"]
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=5,
+                                 creationflags=subprocess.CREATE_NO_WINDOW)
             if res.returncode == 0 and res.stdout.strip():
                 lines = [line.strip() for line in res.stdout.strip().splitlines() if line.strip()]
                 # Prefer dedicated/primary GPU if multiple
@@ -171,6 +183,67 @@ def find_replay_json(dir_path: Path) -> Optional[dict]:
     return None
 
 
+def _nrraw_fallback_sort_key(p: Path):
+    m = re.match(r"^(generated|real)_f(\d+)-f(\d+)_t([\d.]+)$", p.stem)
+    if m:
+        kind, _a, b, t = m.group(1), int(m.group(2)), int(m.group(3)), float(m.group(4))
+        return (0, b, 0 if kind == "generated" else 1, t, p.stem)
+    parts = [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", p.stem)]
+    return (1, parts)
+
+
+def _collect_ordered_nrraw(in_dir: Path, meta: dict) -> List[Path]:
+    """Order .nrraw frames strictly by replay.json cadence when recorded, else by frame index & t."""
+    ordered: List[Path] = []
+    seen = set()
+    for entry in meta.get("frames", []):
+        if isinstance(entry, dict):
+            rel = entry.get("file")
+            if rel:
+                cand = in_dir / rel
+                if cand.is_file():
+                    resolved = cand.resolve()
+                    if resolved not in seen:
+                        ordered.append(cand)
+                        seen.add(resolved)
+    if ordered:
+        return ordered
+    return sorted(in_dir.glob("*.nrraw"), key=_nrraw_fallback_sort_key)
+
+
+def _linear_to_pq_np(lin: "np.ndarray") -> "np.ndarray":
+    # scRGB 1.0 = 80 nits; SMPTE ST.2084 peak = 10000 nits
+    y = np.clip(lin * (80.0 / 10000.0), 0.0, 1.0)
+    ym1 = y ** _PQ_M1
+    return np.clip(((_PQ_C1 + _PQ_C2 * ym1) / (1.0 + _PQ_C3 * ym1)) ** _PQ_M2, 0.0, 1.0)
+
+
+def _linear_to_srgb_np(lin: "np.ndarray") -> "np.ndarray":
+    # Preserve [0, 0.8] linear fidelity while softly rolling highlights > 0.8 to 1.0
+    x = np.maximum(lin, 0.0)
+    x = np.where(x <= 0.8, x, 0.8 + 0.2 * np.tanh((x - 0.8) * 5.0))
+    return np.clip(
+        np.where(x <= 0.0031308, 12.92 * x, 1.055 * (np.maximum(x, 0.0) ** (1.0 / 2.4)) - 0.055),
+        0.0, 1.0,
+    )
+
+
+def _linear_to_pq_scalar(v: float) -> float:
+    import math
+    y = max(0.0, min(1.0, v * (80.0 / 10000.0)))
+    ym1 = math.pow(y, _PQ_M1)
+    return max(0.0, min(1.0, math.pow((_PQ_C1 + _PQ_C2 * ym1) / (1.0 + _PQ_C3 * ym1), _PQ_M2)))
+
+
+def _linear_to_srgb_scalar(v: float) -> float:
+    import math
+    x = max(0.0, v)
+    if x > 0.8:
+        x = 0.8 + 0.2 * math.tanh((x - 0.8) * 5.0)
+    s = 12.92 * x if x <= 0.0031308 else 1.055 * math.pow(x, 1.0 / 2.4) - 0.055
+    return max(0.0, min(1.0, s))
+
+
 def export_replay_directory(in_dir: Path, out_file: Path, codec: str, quality: str, ffmpeg_bin: str) -> bool:
     """Export raw frames or stream from an nr-replay output folder into a high-quality video."""
     meta = find_replay_json(in_dir)
@@ -188,7 +261,7 @@ def export_replay_directory(in_dir: Path, out_file: Path, codec: str, quality: s
     encoder, mode = select_best_encoder(vendor, codec, available)
 
     print("=" * 65)
-    print(f"ANR Universal Video Exporter (nr-export)")
+    print("ANR Universal Video Exporter (nr-export)")
     print(f"Detected GPU:      {gpu_name} ({vendor.upper()})")
     print(f"Selected Encoder:  {encoder} [{mode}]")
     print(f"Input Recording:   {meta.get('recording', 'Unknown')}")
@@ -197,8 +270,8 @@ def export_replay_directory(in_dir: Path, out_file: Path, codec: str, quality: s
     print(f"Output File:       {out_file}")
     print("=" * 65)
 
-    # Collect raw frame files
-    raw_files = sorted(in_dir.glob("*.nrraw"), key=lambda p: p.stem)
+    # Collect raw frame files in true presentation cadence order
+    raw_files = _collect_ordered_nrraw(in_dir, meta)
     if not raw_files:
         print(f"[Error] No .nrraw files found in {in_dir}. Run nr-replay with --raw flag.")
         return False
@@ -241,43 +314,78 @@ def export_replay_directory(in_dir: Path, out_file: Path, codec: str, quality: s
     cmd.extend(get_encoder_params(encoder, quality))
     cmd.append(str(out_file))
 
-    # Execute FFmpeg with piped raw frames
+    # Execute FFmpeg with piped raw frames while asynchronously draining stderr
     try:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        stderr_chunks = []
+
+        def _drain_stderr():
+            if proc.stderr is not None:
+                stderr_chunks.append(proc.stderr.read())
+
+        drain_t = threading.Thread(target=_drain_stderr, daemon=True)
+        drain_t.start()
+
+        expected_pixels = int(width) * int(height)
         for idx, rf in enumerate(raw_files):
             with open(rf, "rb") as f:
                 # 32-byte nrraw header: ("NRRAW1\0\0", version, width, height, dxgi, channels, reserved)
                 header = f.read(32)
+                if len(header) < 32:
+                    continue
+                _ver, fw, fh, dxgi, _ch, _res = struct.unpack("<6I", header[8:32])
                 raw_texels = f.read()
+                if fw * fh != expected_pixels or len(raw_texels) < expected_pixels * 8:
+                    continue
+
+                is_linear_fp16 = dxgi in _DXGI_FP16
+                is_pq10 = dxgi in _DXGI_RGB10A2
 
                 # Convert float16 RGBA texels to destination format
                 if HAVE_NUMPY:
-                    arr = np.frombuffer(raw_texels, dtype=np.float16).astype(np.float32).reshape((-1, 4))[:, :3]
+                    arr = np.frombuffer(raw_texels[:expected_pixels * 8], dtype=np.float16).reshape((-1, 4))[:, :3].astype(np.float32)
+                    arr = np.nan_to_num(arr, nan=0.0, posinf=65504.0, neginf=0.0)
                     if hdr:
-                        out_bytes = np.clip(arr * 65535.0, 0, 65535).astype(np.uint16).tobytes()
-                    else:
-                        # Map scene-linear light to standard sRGB transfer curve
-                        srgb = np.where(arr <= 0.0031308, 12.92 * arr, 1.055 * (np.maximum(arr, 0.0) ** (1.0 / 2.4)) - 0.055)
-                        out_bytes = np.clip(srgb * 255.0, 0, 255).astype(np.uint8).tobytes()
-                else:
-                    # Fallback conversion without numpy
-                    n_pixels = len(raw_texels) // 8
-                    step = 8
-                    buf = bytearray()
-                    for p in range(n_pixels):
-                        r, g, b, _ = struct.unpack_from("<4e", raw_texels, p * step)
-                        if hdr:
-                            buf.extend(struct.pack("<3H", int(max(0.0, min(1.0, r)) * 65535),
-                                                          int(max(0.0, min(1.0, g)) * 65535),
-                                                          int(max(0.0, min(1.0, b)) * 65535)))
+                        if is_linear_fp16:
+                            pq = _linear_to_pq_np(arr)
+                        elif is_pq10:
+                            pq = np.clip(arr, 0.0, 1.0)
                         else:
-                            # Linear to sRGB transfer function
-                            s_r = 12.92 * r if r <= 0.0031308 else 1.055 * (max(0.0, r) ** (1.0 / 2.4)) - 0.055
-                            s_g = 12.92 * g if g <= 0.0031308 else 1.055 * (max(0.0, g) ** (1.0 / 2.4)) - 0.055
-                            s_b = 12.92 * b if b <= 0.0031308 else 1.055 * (max(0.0, b) ** (1.0 / 2.4)) - 0.055
-                            buf.extend(struct.pack("3B", int(max(0.0, min(1.0, s_r)) * 255),
-                                                         int(max(0.0, min(1.0, s_g)) * 255),
-                                                         int(max(0.0, min(1.0, s_b)) * 255)))
+                            # SDR display gamma -> normalize into PQ paper white (203 nits)
+                            lin = np.where(arr <= 0.04045, arr / 12.92, ((np.clip(arr, 0.0, 1.0) + 0.055) / 1.055) ** 2.4)
+                            pq = _linear_to_pq_np(lin * (203.0 / 80.0))
+                        out_bytes = np.clip(np.rint(pq * 65535.0), 0, 65535).astype(np.uint16).tobytes()
+                    else:
+                        if is_linear_fp16:
+                            sdr = _linear_to_srgb_np(arr)
+                        else:
+                            # UNORM8/sRGB and display-referred formats are already display-encoded [0, 1]
+                            sdr = np.clip(arr, 0.0, 1.0)
+                        out_bytes = np.clip(np.rint(sdr * 255.0), 0, 255).astype(np.uint8).tobytes()
+                else:
+                    buf = bytearray()
+                    for p in range(expected_pixels):
+                        r, g, b, _ = struct.unpack_from("<4e", raw_texels, p * 8)
+                        if hdr:
+                            if is_linear_fp16:
+                                hr, hg, hb = _linear_to_pq_scalar(r), _linear_to_pq_scalar(g), _linear_to_pq_scalar(b)
+                            else:
+                                hr = max(0.0, min(1.0, r))
+                                hg = max(0.0, min(1.0, g))
+                                hb = max(0.0, min(1.0, b))
+                            buf.extend(struct.pack("<3H", int(round(hr * 65535)),
+                                                          int(round(hg * 65535)),
+                                                          int(round(hb * 65535))))
+                        else:
+                            if is_linear_fp16:
+                                sr, sg, sb = _linear_to_srgb_scalar(r), _linear_to_srgb_scalar(g), _linear_to_srgb_scalar(b)
+                            else:
+                                sr = max(0.0, min(1.0, r))
+                                sg = max(0.0, min(1.0, g))
+                                sb = max(0.0, min(1.0, b))
+                            buf.extend(struct.pack("3B", int(round(sr * 255)),
+                                                         int(round(sg * 255)),
+                                                         int(round(sb * 255))))
                     out_bytes = bytes(buf)
 
                 try:
@@ -289,8 +397,9 @@ def export_replay_directory(in_dir: Path, out_file: Path, codec: str, quality: s
                 print(f"\rEncoding progress: {idx + 1}/{len(raw_files)} frames ({pct:.1f}%)", end="", flush=True)
 
         proc.stdin.close()
-        stderr_output = proc.stderr.read().decode(errors="replace")
         proc.wait()
+        drain_t.join(timeout=2.0)
+        stderr_output = b"".join(stderr_chunks).decode(errors="replace")
 
         print()
         if proc.returncode == 0:

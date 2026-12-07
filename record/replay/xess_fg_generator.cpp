@@ -146,6 +146,10 @@ public:
     }
 
     bool Create(const FgSetup& setup, ID3D12GraphicsCommandList*, std::string& error) override {
+        if (context_ && destroy_) {
+            ((PfnXessFgDestroyContext)destroy_)(context_);
+            context_ = nullptr;
+        }
         setup_ = setup;
 
         xess_fg_context_handle_t context = nullptr;

@@ -16,6 +16,7 @@ import argparse
 import json
 import math
 import os
+import re
 import struct
 import sys
 from pathlib import Path
@@ -106,34 +107,66 @@ def compute_metrics_pure(texels_a: bytes, texels_b: bytes, width: int, height: i
     }
 
 
+def _natural_stem_key(stem: str):
+    m = re.match(r"^(generated|real)_f(\d+)-f(\d+)_t([\d.]+)$", stem)
+    if m:
+        kind, _a, b, t = m.group(1), int(m.group(2)), int(m.group(3)), float(m.group(4))
+        return (0, b, 0 if kind == "generated" else 1, t, stem)
+    return (1, [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", stem)])
+
+
+def _decode_rgb_numpy(texels: bytes, n_pixels: int) -> "np.ndarray":
+    arr = np.frombuffer(texels[:n_pixels * 8], dtype=np.float16).reshape((-1, 4))[:, :3].astype(np.float32)
+    return np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=0.0)
+
+
 def compute_metrics_numpy(texels_a: bytes, texels_b: bytes, width: int, height: int, dxgi: int) -> Dict[str, float]:
-    """NumPy-accelerated vector computation for exact pixel evaluation on float16 RGBA texels."""
+    """NumPy-accelerated vector computation for exact pixel MSE/PSNR and 8x8 local-windowed SSIM."""
     n_bytes = min(len(texels_a), len(texels_b))
     n_pixels = n_bytes // 8
     if n_pixels == 0:
         return {"mse": 0.0, "mae": 0.0, "psnr_db": 100.0, "ssim": 1.0}
 
-    arr_a = np.frombuffer(texels_a[:n_pixels * 8], dtype=np.float16).reshape((-1, 4))[:, :3].astype(np.float32)
-    arr_b = np.frombuffer(texels_b[:n_pixels * 8], dtype=np.float16).reshape((-1, 4))[:, :3].astype(np.float32)
+    arr_a = _decode_rgb_numpy(texels_a, n_pixels)
+    arr_b = _decode_rgb_numpy(texels_b, n_pixels)
 
-    diff = np.nan_to_num(arr_a - arr_b, nan=0.0, posinf=1.0, neginf=-1.0)
-    arr_a = np.nan_to_num(arr_a, nan=0.0, posinf=1.0, neginf=0.0)
-    arr_b = np.nan_to_num(arr_b, nan=0.0, posinf=1.0, neginf=0.0)
+    diff = arr_a - arr_b
     mse = float(np.mean(diff ** 2))
     mae = float(np.mean(np.abs(diff)))
     psnr = 20.0 * math.log10(1.0 / math.sqrt(mse)) if mse > 1e-10 else 100.0
 
-    mean_a = float(np.mean(arr_a))
-    mean_b = float(np.mean(arr_b))
-    var_a = float(np.var(arr_a))
-    var_b = float(np.var(arr_b))
-    cov_ab = float(np.mean((arr_a - mean_a) * (arr_b - mean_b)))
-
     c1 = (0.01) ** 2
     c2 = (0.03) ** 2
-    denom = (mean_a ** 2 + mean_b ** 2 + c1) * (var_a + var_b + c2)
-    ssim = ((2.0 * mean_a * mean_b + c1) * (2.0 * cov_ab + c2)) / denom if denom > 1e-12 else 1.0
-    ssim = max(0.0, min(1.0, float(ssim)))
+    if width >= 8 and height >= 8 and n_pixels >= width * height:
+        # True 2D 8x8 local-windowed SSIM across luminance/color planes
+        bh = height // 8
+        bw = width // 8
+        img_a = arr_a[:width * height].reshape((height, width, 3))[:bh * 8, :bw * 8]
+        img_b = arr_b[:width * height].reshape((height, width, 3))[:bh * 8, :bw * 8]
+        blk_a = img_a.reshape((bh, 8, bw, 8, 3))
+        blk_b = img_b.reshape((bh, 8, bw, 8, 3))
+
+        mu_a = np.mean(blk_a, axis=(1, 3))
+        mu_b = np.mean(blk_b, axis=(1, 3))
+        da = blk_a - mu_a[:, None, :, None, :]
+        db = blk_b - mu_b[:, None, :, None, :]
+        var_a = np.mean(da * da, axis=(1, 3))
+        var_b = np.mean(db * db, axis=(1, 3))
+        cov_ab = np.mean(da * db, axis=(1, 3))
+
+        num = (2.0 * mu_a * mu_b + c1) * (2.0 * cov_ab + c2)
+        den = (mu_a * mu_a + mu_b * mu_b + c1) * (var_a + var_b + c2)
+        ssim_map = np.where(den > 1e-12, num / np.maximum(den, 1e-12), 1.0)
+        ssim = float(np.mean(ssim_map))
+    else:
+        mean_a = float(np.mean(arr_a))
+        mean_b = float(np.mean(arr_b))
+        var_a = float(np.var(arr_a))
+        var_b = float(np.var(arr_b))
+        cov_ab = float(np.mean((arr_a - mean_a) * (arr_b - mean_b)))
+        denom = (mean_a ** 2 + mean_b ** 2 + c1) * (var_a + var_b + c2)
+        ssim = ((2.0 * mean_a * mean_b + c1) * (2.0 * cov_ab + c2)) / denom if denom > 1e-12 else 1.0
+    ssim = max(0.0, min(1.0, ssim))
 
     return {
         "mse": round(mse, 6),
@@ -143,12 +176,43 @@ def compute_metrics_numpy(texels_a: bytes, texels_b: bytes, width: int, height: 
     }
 
 
+def compute_temporal_flicker(prev_ref: bytes, curr_ref: bytes, prev_test: bytes, curr_test: bytes) -> float:
+    """Inter-frame temporal stability residual: mean(|(test[t]-test[t-1]) - (ref[t]-ref[t-1])|)."""
+    n_bytes = min(len(prev_ref), len(curr_ref), len(prev_test), len(curr_test))
+    n_pixels = n_bytes // 8
+    if n_pixels == 0:
+        return 0.0
+    if HAVE_NUMPY:
+        pr = _decode_rgb_numpy(prev_ref, n_pixels)
+        cr = _decode_rgb_numpy(curr_ref, n_pixels)
+        pt = _decode_rgb_numpy(prev_test, n_pixels)
+        ct = _decode_rgb_numpy(curr_test, n_pixels)
+        return round(float(np.mean(np.abs((ct - pt) - (cr - pr)))), 6)
+
+    step = max(1, n_pixels // 50000)
+    total = 0.0
+    count = 0
+    for p in range(0, n_pixels, step):
+        off = p * 8
+        r0 = struct.unpack_from("<4e", prev_ref, off)[:3]
+        r1 = struct.unpack_from("<4e", curr_ref, off)[:3]
+        t0 = struct.unpack_from("<4e", prev_test, off)[:3]
+        t1 = struct.unpack_from("<4e", curr_test, off)[:3]
+        for k in range(3):
+            vals = (r0[k], r1[k], t0[k], t1[k])
+            if not all(math.isfinite(v) for v in vals):
+                continue
+            total += abs((t1[k] - t0[k]) - (r1[k] - r0[k]))
+            count += 1
+    return round(total / count, 6) if count else 0.0
+
+
 def evaluate_directories(dir_ref: Path, dir_test: Path, out_report: Optional[Path]) -> bool:
     """Compare all matching raw frames between two replay directories."""
     files_ref = {p.stem: p for p in dir_ref.glob("*.nrraw")}
     files_test = {p.stem: p for p in dir_test.glob("*.nrraw")}
 
-    common_keys = sorted(set(files_ref.keys()) & set(files_test.keys()))
+    common_keys = sorted(set(files_ref.keys()) & set(files_test.keys()), key=_natural_stem_key)
     if not common_keys:
         print(f"[Error] No matching frame stems found between {dir_ref} and {dir_test}.")
         return False
@@ -158,12 +222,15 @@ def evaluate_directories(dir_ref: Path, dir_test: Path, out_report: Optional[Pat
     print(f"Reference Folder: {dir_ref}")
     print(f"Test Folder:      {dir_test}")
     print(f"Matching Frames:  {len(common_keys)}")
-    print(f"Engine:           {'NumPy (Vectorized)' if HAVE_NUMPY else 'Pure Python (Native)'}")
+    print(f"Engine:           {'NumPy (8x8 Windowed SSIM)' if HAVE_NUMPY else 'Pure Python (Native)'}")
     print("=" * 70)
 
     results = []
     total_psnr = 0.0
     total_ssim = 0.0
+    total_flicker = 0.0
+    flicker_count = 0
+    prev_pair = None
 
     for idx, key in enumerate(common_keys):
         w1, h1, dxgi1, tex_ref = read_nrraw(files_ref[key])
@@ -171,6 +238,7 @@ def evaluate_directories(dir_ref: Path, dir_test: Path, out_report: Optional[Pat
 
         if w1 != w2 or h1 != h2:
             print(f"[Warning] Frame {key} resolution mismatch: {w1}x{h1} vs {w2}x{h2}. Skipping.")
+            prev_pair = None
             continue
 
         if HAVE_NUMPY:
@@ -178,13 +246,21 @@ def evaluate_directories(dir_ref: Path, dir_test: Path, out_report: Optional[Pat
         else:
             metrics = compute_metrics_pure(tex_ref, tex_test, w1, h1, dxgi1)
 
+        if prev_pair is not None and prev_pair[0] == w1 and prev_pair[1] == h1:
+            flicker = compute_temporal_flicker(prev_pair[2], tex_ref, prev_pair[3], tex_test)
+            metrics["temporal_flicker"] = flicker
+            total_flicker += flicker
+            flicker_count += 1
+        prev_pair = (w1, h1, tex_ref, tex_test)
+
         metrics["frame"] = key
         results.append(metrics)
         total_psnr += metrics["psnr_db"]
         total_ssim += metrics["ssim"]
 
         if (idx + 1) % 10 == 0 or idx + 1 == len(common_keys):
-            print(f"Frame [{idx+1}/{len(common_keys)}] {key:<20} | PSNR: {metrics['psnr_db']:>6.2f} dB | SSIM: {metrics['ssim']:.4f}")
+            fl_txt = f" | Flicker: {metrics['temporal_flicker']:.5f}" if "temporal_flicker" in metrics else ""
+            print(f"Frame [{idx+1}/{len(common_keys)}] {key:<22} | PSNR: {metrics['psnr_db']:>6.2f} dB | SSIM: {metrics['ssim']:.4f}{fl_txt}")
 
     if not results:
         print("[Error] No valid matching frames could be evaluated.")
@@ -192,10 +268,13 @@ def evaluate_directories(dir_ref: Path, dir_test: Path, out_report: Optional[Pat
 
     avg_psnr = total_psnr / len(results)
     avg_ssim = total_ssim / len(results)
+    avg_flicker = (total_flicker / flicker_count) if flicker_count else 0.0
 
     print("-" * 70)
-    print(f"AVERAGE PSNR: {avg_psnr:.2f} dB")
-    print(f"AVERAGE SSIM: {avg_ssim:.4f}")
+    print(f"AVERAGE PSNR:             {avg_psnr:.2f} dB")
+    print(f"AVERAGE SSIM:             {avg_ssim:.4f}")
+    if flicker_count:
+        print(f"AVERAGE TEMPORAL FLICKER: {avg_flicker:.6f}")
     if avg_psnr > 40.0 and avg_ssim > 0.98:
         print("Verdict:      PERCEPTUALLY LOSSLESS / FLAWLESS RECONSTRUCTION")
     elif avg_psnr > 32.0 and avg_ssim > 0.92:
@@ -208,9 +287,10 @@ def evaluate_directories(dir_ref: Path, dir_test: Path, out_report: Optional[Pat
         report_data = {
             "reference": str(dir_ref),
             "test": str(dir_test),
-            "frame_count": len(common_keys),
+            "frame_count": len(results),
             "average_psnr_db": round(avg_psnr, 2),
             "average_ssim": round(avg_ssim, 4),
+            "average_temporal_flicker": round(avg_flicker, 6) if flicker_count else None,
             "frames": results
         }
         with open(out_report, "w", encoding="utf-8") as f:

@@ -23,8 +23,7 @@ HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent
 
 
-def get_steam_libraries():
-    libraries = []
+def _iter_steam_roots():
     candidates = [
         Path(r"C:\Program Files (x86)\Steam"),
         Path(r"C:\Program Files\Steam"),
@@ -32,20 +31,69 @@ def get_steam_libraries():
         Path.home() / ".steam/steam",
         Path.home() / ".steam/root",
     ]
-    for c in candidates:
+    if sys.platform == "win32":
+        try:
+            import winreg
+            reg_paths = [
+                (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
+            ]
+            for hive, subkey, value_name in reg_paths:
+                try:
+                    with winreg.OpenKey(hive, subkey) as key:
+                        val, _ = winreg.QueryValueEx(key, value_name)
+                        if val:
+                            candidates.insert(0, Path(val))
+                except OSError:
+                    pass
+        except ImportError:
+            pass
+    return candidates
+
+
+def get_steam_libraries():
+    libraries = []
+    for c in _iter_steam_roots():
         vdf = c / "steamapps" / "libraryfolders.vdf"
         if vdf.is_file():
             try:
                 content = vdf.read_text(encoding="utf-8", errors="ignore")
                 for match in re.finditer(r'"path"\s+"([^"]+)"', content):
                     p = Path(match.group(1).replace("\\\\", "\\"))
-                    if p.is_dir() and (p / "steamapps" / "common").is_dir():
-                        libraries.append(p / "steamapps" / "common")
+                    common = p / "steamapps" / "common"
+                    if common.is_dir():
+                        libraries.append(common)
             except Exception:
                 pass
-            if c / "steamapps" / "common" not in libraries and (c / "steamapps" / "common").is_dir():
-                libraries.append(c / "steamapps" / "common")
+        common = c / "steamapps" / "common"
+        if common.is_dir() and common not in libraries:
+            libraries.append(common)
     return list(dict.fromkeys(libraries))
+
+
+def get_gog_games():
+    games = []
+    if sys.platform != "win32":
+        return games
+    try:
+        import winreg
+        for subkey in (r"SOFTWARE\WOW6432Node\GOG.com\Games", r"SOFTWARE\GOG.com\Games"):
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, subkey) as root:
+                    count = winreg.QueryInfoKey(root)[0]
+                    for i in range(count):
+                        gid = winreg.EnumKey(root, i)
+                        with winreg.OpenKey(root, gid) as gkey:
+                            loc, _ = winreg.QueryValueEx(gkey, "path")
+                            name, _ = winreg.QueryValueEx(gkey, "gameName")
+                            if loc and Path(loc).is_dir():
+                                games.append((name, Path(loc)))
+            except OSError:
+                pass
+    except ImportError:
+        pass
+    return games
 
 
 def get_epic_games():
@@ -64,6 +112,28 @@ def get_epic_games():
     return games
 
 
+_SKIP_DIRS = ("paks", "content", "data", "music", "sound", "textures", "movies", "assets", "locales", "shadercache", ".git")
+_SKIP_EXES = ("crash", "reporter", "unins", "setup", "helper", "eac", "battleye", "easyanticheat", "redist", "vcredist", "dxsetup", "bootstrap")
+
+
+def _select_primary_exe(folder: Path, exes):
+    valid = [e for e in exes if not any(x in e.name.lower() for x in _SKIP_EXES)]
+    if not valid:
+        return None
+    folder_low = folder.name.lower().replace(" ", "")
+
+    def score(p: Path):
+        n = p.name.lower()
+        return (
+            0 if "win64-shipping" in n else 1,
+            0 if "launcher" not in n else 1,
+            0 if folder_low[:6] in n.replace(" ", "") else 1,
+            len(p.parts),
+        )
+
+    return min(valid, key=score)
+
+
 def probe_game_folder(folder):
     info = {
         "optiscaler": False,
@@ -78,27 +148,29 @@ def probe_game_folder(folder):
     }
 
     try:
-        exes = list(folder.glob("*.exe")) + list(folder.glob("*/*.exe")) + list(folder.glob("*/*/*.exe"))
-        # Exclude crash reporters, installers, launchers where possible
-        valid_exes = [e for e in exes if not any(x in e.name.lower() for x in ("crash", "reporter", "unins", "setup", "helper", "eac"))]
-        if valid_exes:
-            info["exe"] = valid_exes[0]
-
-        # Scan game root and binary directories up to depth 2 to avoid scanning massive asset packs
+        # Scan game root and binary directories up to depth 3 (handles UE Binaries/Win64 layouts)
         scan_dirs = [folder]
         for sub in folder.iterdir():
-            if sub.is_dir() and not any(ign in sub.name.lower() for ign in ("paks", "content", "data", "music", "sound", "textures", "movies", "assets")):
-                scan_dirs.append(sub)
-                for sub2 in sub.iterdir():
-                    if sub2.is_dir() and not any(ign in sub2.name.lower() for ign in ("paks", "content", "data", "music", "sound", "textures", "movies", "assets")):
-                        scan_dirs.append(sub2)
+            if not sub.is_dir() or any(ign in sub.name.lower() for ign in _SKIP_DIRS):
+                continue
+            scan_dirs.append(sub)
+            for sub2 in sub.iterdir():
+                if not sub2.is_dir() or any(ign in sub2.name.lower() for ign in _SKIP_DIRS):
+                    continue
+                scan_dirs.append(sub2)
+                for sub3 in sub2.iterdir():
+                    if sub3.is_dir() and not any(ign in sub3.name.lower() for ign in _SKIP_DIRS):
+                        scan_dirs.append(sub3)
 
+        exes = []
         for d in scan_dirs:
             for p in d.iterdir():
                 if not p.is_file():
                     continue
                 name_lower = p.name.lower()
-                if name_lower == "optiscaler.ini":
+                if name_lower.endswith(".exe"):
+                    exes.append(p)
+                elif name_lower == "optiscaler.ini":
                     info["optiscaler"] = True
                     info["optiscaler_ini"] = p
                 elif name_lower == "nvngx_dlssg.dll":
@@ -114,6 +186,7 @@ def probe_game_folder(folder):
                     info["fsr"] = True
                 elif name_lower == "libxess.dll":
                     info["xess"] = True
+        info["exe"] = _select_primary_exe(folder, exes)
     except Exception:
         pass
 
@@ -130,6 +203,14 @@ class DetectedGame:
         self.source = source
         self.platform = source.capitalize()
         self.meta = meta or {}
+
+    @property
+    def exe_path(self):
+        return (self.install_dir / self.exe_name).resolve() if self.exe_name else None
+
+    @property
+    def exe_dir(self):
+        return self.exe_path.parent if self.exe_path else self.install_dir
 
     def __getitem__(self, key):
         if key == "name":
@@ -148,6 +229,16 @@ class DetectedGame:
         return f"<DetectedGame {self.name} [{self.source}] ({self.install_dir})>"
 
 
+def _rel_exe(root: Path, meta: dict) -> str:
+    exe = meta.get("exe")
+    if not exe:
+        return ""
+    try:
+        return exe.relative_to(root).as_posix()
+    except ValueError:
+        return exe.name
+
+
 def scan_steam_games():
     games = []
     steam_libs = get_steam_libraries()
@@ -157,11 +248,10 @@ def scan_steam_games():
         for game_dir in lib.iterdir():
             if game_dir.is_dir():
                 meta = probe_game_folder(game_dir)
-                exe_name = meta["exe"].name if meta.get("exe") else ""
                 games.append(DetectedGame(
                     name=game_dir.name,
                     install_dir=game_dir,
-                    exe_name=exe_name,
+                    exe_name=_rel_exe(game_dir, meta),
                     source="steam",
                     meta=meta,
                 ))
@@ -172,50 +262,124 @@ def scan_epic_games():
     games = []
     for name, path in get_epic_games():
         meta = probe_game_folder(path)
-        exe_name = meta["exe"].name if meta.get("exe") else ""
         games.append(DetectedGame(
             name=name,
             install_dir=path,
-            exe_name=exe_name,
+            exe_name=_rel_exe(path, meta),
             source="epic",
             meta=meta,
         ))
     return games
 
 
+def scan_gog_games():
+    games = []
+    for name, path in get_gog_games():
+        meta = probe_game_folder(path)
+        games.append(DetectedGame(
+            name=name,
+            install_dir=path,
+            exe_name=_rel_exe(path, meta),
+            source="gog",
+            meta=meta,
+        ))
+    return games
+
+
 def scan_games(extra_dirs=None):
-    results = scan_steam_games() + scan_epic_games()
+    results = scan_steam_games() + scan_epic_games() + scan_gog_games()
     if extra_dirs:
         for ed in extra_dirs:
             p = Path(ed)
             if p.is_dir():
                 meta = probe_game_folder(p)
-                exe_name = meta["exe"].name if meta.get("exe") else ""
                 results.append(DetectedGame(
                     name=p.name,
                     install_dir=p,
-                    exe_name=exe_name,
+                    exe_name=_rel_exe(p, meta),
                     source="custom",
                     meta=meta,
                 ))
     return results
 
 
-def install_into_game(game_path, upscaler=None):
+def upsert_ini_key(content: str, key: str, value: str, section: str = None, sep: str = "=") -> str:
+    """Update an active or commented key in an INI file, or insert it into [section] / EOF."""
+    k_re = re.escape(key)
+    replacement = f"{key}{sep}{value}"
+    active_pat = re.compile(rf"(?im)^[ \t]*{k_re}[ \t]*=.*$")
+    if active_pat.search(content):
+        return active_pat.sub(lambda _: replacement, content, count=1)
+
+    commented_pat = re.compile(rf"(?im)^[ \t]*[;#][ \t]*{k_re}[ \t]*=.*$")
+    if commented_pat.search(content):
+        return commented_pat.sub(lambda _: replacement, content, count=1)
+
+    if section:
+        sec_pat = re.compile(rf"(?im)^[ \t]*\[{re.escape(section)}\][ \t]*\r?$")
+        m = sec_pat.search(content)
+        if m:
+            pos = m.end()
+            return content[:pos] + f"\n{replacement}" + content[pos:]
+        tail = "" if (not content or content.endswith("\n")) else "\n"
+        return content + f"{tail}\n[{section}]\n{replacement}\n"
+
+    tail = "" if (not content or content.endswith("\n")) else "\n"
+    return content + f"{tail}{replacement}\n"
+
+
+def find_optiscaler_ini(game_path: Path):
+    opti_ini = game_path / "OptiScaler.ini"
+    if opti_ini.exists():
+        return opti_ini
+    for pattern in ("*/OptiScaler.ini", "*/*/OptiScaler.ini", "*/*/*/OptiScaler.ini"):
+        found = list(game_path.glob(pattern))
+        if found:
+            return found[0]
+    return None
+
+
+def _deploy_built_binaries(dest_record: Path):
+    """Copy compiled capture DLLs and shader kernels when built locally."""
+    bin_dirs = [
+        REPO_ROOT / "build" / "bin",
+        REPO_ROOT / "build" / "bin" / "Release",
+        REPO_ROOT / "build" / "Release",
+        REPO_ROOT / "bazel-bin" / "record" / "capture",
+    ]
+    for name, sub in (("nvngx_dlssg.dll", "dlssg"), ("nr_record_sr.dll", "dlss")):
+        for d in bin_dirs:
+            cand = d / name
+            if cand.is_file():
+                target = dest_record / sub / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(cand, target)
+                print(f"[+] Deployed {name} -> {target}")
+                break
+
+    kernel_dir = REPO_ROOT / "bazel-bin" / "record"
+    if kernel_dir.is_dir():
+        for ext in ("*.dxil", "*.spv"):
+            for k in kernel_dir.glob(ext):
+                sub = "dlssg" if k.suffix == ".spv" else None
+                targets = [dest_record / "dlssg" / "kernels"] if sub else [dest_record / "dlssg" / "kernels", dest_record / "dlss" / "kernels"]
+                for t in targets:
+                    t.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(k, t / k.name)
+
+
+def install_into_game(game_path, upscaler=None, fg_provider=None):
     game_path = Path(game_path).resolve()
     if not game_path.is_dir():
         sys.exit(f"Error: {game_path} is not a valid directory.")
 
-    opti_ini = game_path / "OptiScaler.ini"
+    found_ini = find_optiscaler_ini(game_path)
+    if found_ini:
+        opti_ini = found_ini
+        game_path = opti_ini.parent
+    else:
+        opti_ini = game_path / "OptiScaler.ini"
     opti_dir = game_path / "OptiScaler"
-
-    # Search subdirectories if not directly in root
-    if not opti_ini.exists():
-        found = list(game_path.glob("*/OptiScaler.ini")) + list(game_path.glob("*/*/OptiScaler.ini"))
-        if found:
-            opti_ini = found[0]
-            game_path = opti_ini.parent
-            opti_dir = game_path / "OptiScaler"
 
     if not opti_ini.exists() or not opti_dir.is_dir():
         print(f"[!] Warning: OptiScaler not detected in '{game_path}'.")
@@ -231,70 +395,105 @@ def install_into_game(game_path, upscaler=None):
         shutil.copy2(opti_ini, backup_ini)
         print(f"[+] Created original backup -> {backup_ini}")
 
-    # Copy nr-record capture files
+    # Copy nr-record capture files & built binaries
     src_record = REPO_ROOT / "record" / "capture"
     dest_record = opti_dir / "custom" / "nr-record"
     dest_record.mkdir(parents=True, exist_ok=True)
+    _deploy_built_binaries(dest_record)
 
-    # Check for ANR FG DLL
+    # Check for ANR FG DLL for dlssg forward
     anr_dll = opti_dir / "custom" / "Apex Neural Rendering FG" / "dlssg" / "nvngx_dlssg.dll"
-    forward_val = r"..\..\Apex Neural Rendering FG\dlssg\nvngx_dlssg.dll" if anr_dll.exists() else "nvidia"
-    forward_name = "ANR FG" if anr_dll.exists() else "NVIDIA DLSS-G"
+    if fg_provider == "nvidia":
+        fg_forward_val = "nvidia"
+        fg_forward_name = "NVIDIA DLSS-G"
+    elif anr_dll.exists():
+        fg_forward_val = r"..\..\Apex Neural Rendering FG\dlssg\nvngx_dlssg.dll"
+        fg_forward_name = "ANR FG"
+    elif fg_provider == "anr":
+        fg_forward_val = ""
+        fg_forward_name = "Real frames / OptiScaler FG (ANR FG DLL not installed)"
+    else:
+        fg_forward_val = "nvidia"
+        fg_forward_name = "NVIDIA DLSS-G (fallback)"
 
-    # Configure nr_record.ini
+    # Configure dlssg/nr_record.ini
     dest_dlssg_ini = dest_record / "dlssg" / "nr_record.ini"
     dest_dlssg_ini.parent.mkdir(parents=True, exist_ok=True)
     src_ini = src_record / "nr_record.ini"
-    if src_ini.exists() and not dest_dlssg_ini.exists():
+    if not dest_dlssg_ini.exists() and src_ini.exists():
         text = src_ini.read_text(encoding="utf-8")
-        text = re.sub(r'(?m)^forward\s*=.*', f'forward = {forward_val}', text)
-        dest_dlssg_ini.write_text(text, encoding="utf-8")
-        print(f"[+] Deployed and configured -> {dest_dlssg_ini} (Forward: {forward_name})")
-
-    # Update OptiScaler.ini
-    ini_content = opti_ini.read_text(encoding="utf-8")
-    if "FGNvngxReplacement" in ini_content:
-        ini_content = re.sub(r'(?m)^FGNvngxReplacement=.*', 'FGNvngxReplacement=nr-record', ini_content)
+    elif dest_dlssg_ini.exists():
+        text = dest_dlssg_ini.read_text(encoding="utf-8")
     else:
-        ini_content += "\n[FrameGen]\nFGNvngxReplacement=nr-record\n"
+        text = "record_key = F6\ncapture_key = F9\ncapture_frames = 8\n"
+    text = upsert_ini_key(text, "forward", fg_forward_val, sep=" = ")
+    dest_dlssg_ini.write_text(text, encoding="utf-8")
+    print(f"[+] Deployed and configured -> {dest_dlssg_ini} (Forward: {fg_forward_name})")
 
-    # Optional upscaler tuning (e.g. XeSS for Intel Arc 140V, or ANR native)
+    # Configure dlss/nr_record.ini for SR / RR capture & ANR native upscaling
+    dest_sr_ini = dest_record / "dlss" / "nr_record.ini"
+    dest_sr_ini.parent.mkdir(parents=True, exist_ok=True)
+    src_sr_ini = src_record / "nr_record_sr.ini"
+    if not dest_sr_ini.exists() and src_sr_ini.exists():
+        sr_text = src_sr_ini.read_text(encoding="utf-8")
+    elif dest_sr_ini.exists():
+        sr_text = dest_sr_ini.read_text(encoding="utf-8")
+    else:
+        sr_text = "record_key = F6\ncapture_key = F9\ncapture_frames = 8\nrecord_output = 1\n"
+
+    sr_forward_map = {
+        "anr": "anr",
+        "anr-sr": "anr",
+        "anr-rr": "anr-rr",
+        "xess": "xess",
+        "dlss": "nvidia",
+        "fsr21": "ffx",
+        "fsr22": "ffx",
+        "fsr31": "ffx",
+    }
     if upscaler:
-        if "Dx12Upscaler" in ini_content:
-            ini_content = re.sub(r'(?m)^Dx12Upscaler=.*', f'Dx12Upscaler={upscaler}', ini_content)
-        else:
-            ini_content += f"\n[Upscalers]\nDx12Upscaler={upscaler}\n"
-        print(f"[+] Configured Dx12Upscaler = {upscaler} in OptiScaler.ini")
+        sr_forward = sr_forward_map.get(upscaler, "auto")
+        sr_text = upsert_ini_key(sr_text, "forward", sr_forward, sep=" = ")
+    dest_sr_ini.write_text(sr_text, encoding="utf-8")
+
+    # Update OptiScaler.ini cleanly (handles active, commented, or missing keys)
+    ini_content = opti_ini.read_text(encoding="utf-8", errors="ignore")
+    ini_content = upsert_ini_key(ini_content, "FGNvngxReplacement", "nr-record", section="FrameGen")
+
+    if upscaler:
+        opti_upscaler = "nr-record" if upscaler in ("anr", "anr-sr", "anr-rr") else upscaler
+        ini_content = upsert_ini_key(ini_content, "Dx12Upscaler", opti_upscaler, section="Upscalers")
+        print(f"[+] Configured Dx12Upscaler = {opti_upscaler} (SR forward: {sr_forward}) in OptiScaler.ini")
 
     opti_ini.write_text(ini_content, encoding="utf-8")
     print(f"[✓] Successfully configured OptiScaler in: {game_path}")
-    print(f"    - Frame Generation Hook: FGNvngxReplacement=nr-record")
-    print(f"    - Forward Target: {forward_name}")
+    print("    - Frame Generation Hook: FGNvngxReplacement=nr-record")
+    print(f"    - FG Forward Target: {fg_forward_name}")
     print("    - Hotkeys: F6 = Start/Stop Recording, F9 = Capture 8 Frames")
     return True
 
 
 def uninstall_from_game(game_path):
     game_path = Path(game_path).resolve()
-    opti_ini = game_path / "OptiScaler.ini"
-    if not opti_ini.exists():
-        found = list(game_path.glob("*/OptiScaler.ini"))
-        if found:
-            opti_ini = found[0]
-            game_path = opti_ini.parent
+    found_ini = find_optiscaler_ini(game_path)
+    if found_ini:
+        opti_ini = found_ini
+        game_path = opti_ini.parent
+    else:
+        opti_ini = game_path / "OptiScaler.ini"
 
     opti_dir = game_path / "OptiScaler"
     backup_ini = opti_dir / "nr_record_backup" / "OptiScaler.ini"
 
     if backup_ini.exists():
         shutil.copy2(backup_ini, opti_ini)
-        print(f"[+] Restored original OptiScaler.ini from backup.")
+        print("[+] Restored original OptiScaler.ini from backup.")
     else:
         if opti_ini.exists():
-            text = opti_ini.read_text(encoding="utf-8")
-            text = re.sub(r'(?m)^FGNvngxReplacement=nr-record', 'FGNvngxReplacement=auto', text)
+            text = opti_ini.read_text(encoding="utf-8", errors="ignore")
+            text = re.sub(r'(?im)^\s*FGNvngxReplacement\s*=\s*nr-record', 'FGNvngxReplacement=auto', text)
             opti_ini.write_text(text, encoding="utf-8")
-            print(f"[+] Reset FGNvngxReplacement=auto in OptiScaler.ini.")
+            print("[+] Reset FGNvngxReplacement=auto in OptiScaler.ini.")
 
     dest_record = opti_dir / "custom" / "nr-record"
     if dest_record.is_dir():
@@ -311,7 +510,9 @@ def main():
     parser.add_argument("--install", "-i", help="Game number from scan, or full folder path to install into")
     parser.add_argument("--uninstall", "-u", help="Game number from scan, or full folder path to uninstall from")
     parser.add_argument("--upscaler", choices=("anr", "anr-sr", "anr-rr", "xess", "dlss", "fsr21", "fsr22", "fsr31"),
-                        help="Configure primary upscaler in OptiScaler.ini (Recommended: 'anr' / 'anr-rr', or 'xess' for Intel Arc 140V)")
+                        help="Configure primary upscaler in OptiScaler.ini (Recommended: 'anr' / 'anr-rr', or 'xess' for Intel Arc)")
+    parser.add_argument("--fg-provider", choices=("anr", "nvidia", "auto"),
+                        help="Frame generation forward target for dlssg/nr_record.ini")
     parser.add_argument("--path", "-p", type=Path, help="Additional custom directory to scan")
 
     args = parser.parse_args()
@@ -323,7 +524,7 @@ def main():
         target = args.install
         if target.isdigit() and 1 <= int(target) <= len(games):
             target = games[int(target) - 1]["path"]
-        install_into_game(target, args.upscaler)
+        install_into_game(target, args.upscaler, args.fg_provider)
         return
 
     if args.uninstall:

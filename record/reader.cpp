@@ -170,7 +170,8 @@ bool Inflate(Recording& r, const IndexRecord& ix, Pool& pool, DecodeScratch& s, 
             error = "frames.bin: a frame's block header does not match its index";
             return false;
         }
-        std::vector<uint32_t> sizes(h.blocks);
+        s.sizes.resize(h.blocks);
+        std::vector<uint32_t>& sizes = s.sizes;
         std::memcpy(sizes.data(), stored.data() + sizeof(h), 4ull * h.blocks);
         s.block_at.resize(h.blocks);
         uint64_t at = sizeof(h) + 4ull * h.blocks;

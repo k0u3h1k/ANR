@@ -14,6 +14,8 @@ param (
     [string]$Uninstall,
     [ValidateSet("anr", "anr-sr", "anr-rr", "xess", "dlss", "fsr21", "fsr22", "fsr31")]
     [string]$Upscaler,
+    [ValidateSet("anr", "nvidia", "auto")]
+    [string]$FgProvider,
     [string]$Path
 )
 
@@ -25,6 +27,7 @@ if ($Python) {
     if ($Install) { $ScriptArgs += @("--install", $Install) }
     if ($Uninstall) { $ScriptArgs += @("--uninstall", $Uninstall) }
     if ($Upscaler) { $ScriptArgs += @("--upscaler", $Upscaler) }
+    if ($FgProvider) { $ScriptArgs += @("--fg-provider", $FgProvider) }
     if ($Path) { $ScriptArgs += @("--path", $Path) }
 
     & $Python @ScriptArgs

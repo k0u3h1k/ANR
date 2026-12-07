@@ -26,10 +26,34 @@ if (Test-Path $driverStore) {
     }
 }
 
-# 3. Known Steam and game library folders
-$steamCommon = "$env:ProgramFiles (x86)\Steam\steamapps\common"
-if (Test-Path $steamCommon) {
-    $match = Get-ChildItem -Path $steamCommon -Filter "nvngx_dlssg.dll" -Recurse -ErrorAction SilentlyContinue -Depth 4 | Select-Object -First 1
+# 3. Known Steam library folders (via registry + libraryfolders.vdf + default x86 path)
+$steamRoots = @()
+try {
+    $steamReg = Get-ItemProperty -Path "HKCU:\Software\Valve\Steam" -Name "SteamPath" -ErrorAction SilentlyContinue
+    if ($steamReg -and $steamReg.SteamPath) { $steamRoots += $steamReg.SteamPath }
+} catch {}
+$defaultSteam = Join-Path ${env:ProgramFiles(x86)} "Steam"
+if ($defaultSteam) { $steamRoots += $defaultSteam }
+
+$steamLibraries = @()
+foreach ($root in ($steamRoots | Select-Object -Unique)) {
+    $vdf = Join-Path $root "steamapps\libraryfolders.vdf"
+    if (Test-Path $vdf) {
+        $vdfLines = Get-Content $vdf -ErrorAction SilentlyContinue
+        foreach ($line in $vdfLines) {
+            if ($line -match '"path"\s+"([^"]+)"') {
+                $libPath = $Matches[1] -replace '\\\\', '\'
+                $common = Join-Path $libPath "steamapps\common"
+                if (Test-Path $common) { $steamLibraries += $common }
+            }
+        }
+    }
+    $fallbackCommon = Join-Path $root "steamapps\common"
+    if (Test-Path $fallbackCommon) { $steamLibraries += $fallbackCommon }
+}
+
+foreach ($steamCommon in ($steamLibraries | Select-Object -Unique)) {
+    $match = Get-ChildItem -Path $steamCommon -Filter "nvngx_dlssg.dll" -Recurse -ErrorAction SilentlyContinue -Depth 5 | Select-Object -First 1
     if ($match) {
         Write-Output $match.FullName
         exit 0

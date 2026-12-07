@@ -114,6 +114,7 @@ cc_binary(
         ":mode_switch",
         ":modes",
         ":scene_header",
+        "//renderer/clips:pure",
         "//renderer/clips:study_entry",
         "//renderer/clips:viewer",
     ],

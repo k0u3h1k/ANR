@@ -26,8 +26,12 @@ import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-# Frame generation (provider, nvidia) and SR and RR (dlss, dlssd, ngx, fsr, xess, recorded): README.md "Generators".
-GENERATORS = ("provider", "nvidia", "dlss", "dlssd", "ngx", "fsr", "xess", "recorded")
+# Frame generation (provider, nvidia, anr*) and SR and RR (dlss, dlssd, ngx, fsr, ffx, xess, anr-sr, anr-rr, recorded): README.md "Generators".
+GENERATORS = (
+    "provider", "nvidia", "dlss", "dlssd", "ngx", "fsr", "ffx", "xess",
+    "anr", "anr-fg", "anr-native", "anr-sr", "anr-rr", "recorded",
+)
+BUILTIN_GENERATORS = ("recorded", "anr", "anr-fg", "anr-native", "anr-sr", "anr-rr")
 
 
 def wine_path(path):
@@ -198,10 +202,10 @@ def main(argv=None):
     parser.add_argument("--prefix")
     parser.add_argument("--nvidia-wine", help="the NVIDIA driver's NGX DLLs for Wine")
     args = parser.parse_args(argv)
-    if not args.dll and args.generator != "recorded":
-        parser.error("--dll is needed (but for --generator recorded)")
-    if args.b_generator and not args.b_dll and args.b_generator != "recorded":
-        parser.error("--b-generator needs --b-dll (but for recorded)")
+    if not args.dll and args.generator not in BUILTIN_GENERATORS:
+        parser.error(f"--dll is needed for --generator {args.generator}")
+    if args.b_generator and not args.b_dll and args.b_generator not in BUILTIN_GENERATORS:
+        parser.error(f"--b-generator needs --b-dll for {args.b_generator}")
     if not args.video and not args.raw:
         parser.error("nothing to write: give --video and/or --raw")
 

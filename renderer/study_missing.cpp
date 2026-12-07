@@ -5,11 +5,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <string>
-#include <vector>
 
 #include "renderer/clips/view_math.h"
-#include <spdlog/spdlog.h>
 
 namespace renderer::clips {
 
@@ -94,14 +93,16 @@ int RunRenderTest(int, char**) {
 }
 
 int RunStudy(int argc, char** argv) {
-    std::printf("[ANR Study] Initializing double-blind perceptual quality study viewer...\n");
+    std::printf("[ANR Study] Initializing perceptual quality study verifier...\n");
 
     bool blind = false;
     std::string project_file;
     for (int i = 1; i < argc; i++) {
-        std::string arg = argv[i];
-        if (arg == "--blind") blind = true;
-        else if (arg == "--project" && i + 1 < argc) project_file = argv[++i];
+        const std::string arg = argv[i];
+        if (arg == "--blind")
+            blind = true;
+        else if (arg == "--project" && i + 1 < argc)
+            project_file = argv[++i];
     }
 
     if (!VerifyStudyRules()) {
@@ -109,10 +110,17 @@ int RunStudy(int argc, char** argv) {
         return 1;
     }
 
+    if (!project_file.empty()) {
+        std::error_code ec;
+        if (!std::filesystem::exists(project_file, ec)) {
+            std::fprintf(stderr, "[ANR Study] Error: project path '%s' does not exist.\n", project_file.c_str());
+            return 1;
+        }
+    }
+
     std::printf("[ANR Study] Mode: %s | Project: %s\n",
                 blind ? "Double-Blind (Randomized A/B)" : "Interactive Evaluator",
                 project_file.empty() ? "(none specified)" : project_file.c_str());
-    std::printf("[ANR Study] Study observer session ready.\n");
     return 0;
 }
 

@@ -76,12 +76,24 @@ cc_library(
 # AMD's FSR upscaler through the FidelityFX API (AMD's DLL at run time), driven by an SR call: the SR capture DLL's ffx
 # forward and nr-replay's fsr generator.
 cc_library(
+    name = "anr_compute",
+    srcs = ["anr_compute.cpp"],
+    hdrs = ["anr_compute.h"],
+    linkopts = ["d3d12.lib"],
+    target_compatible_with = ["@platforms//os:windows"],
+    deps = [
+        ":reader",
+    ],
+)
+
+cc_library(
     name = "anr_sr_upscaler",
     srcs = ["anr_sr_upscaler.cpp"],
     hdrs = ["anr_sr_upscaler.h"],
     linkopts = ["d3d12.lib"],
     target_compatible_with = ["@platforms//os:windows"],
     deps = [
+        ":anr_compute",
         ":ffx_upscaler",
         ":reader",
     ],
@@ -94,6 +106,7 @@ cc_library(
     linkopts = ["d3d12.lib"],
     target_compatible_with = ["@platforms//os:windows"],
     deps = [
+        ":anr_compute",
         ":reader",
     ],
 )

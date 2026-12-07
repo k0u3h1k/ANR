@@ -17,6 +17,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -39,7 +40,11 @@ def find_binary(name, custom_path=None):
         REPO_ROOT / "bazel-bin" / "renderer" / f"{name}.exe",
         REPO_ROOT / "build" / "bin" / name,
         REPO_ROOT / "build" / "bin" / f"{name}.exe",
+        REPO_ROOT / "build" / "bin" / "Release" / f"{name}.exe",
         REPO_ROOT / "build" / "Release" / f"{name}.exe",
+        REPO_ROOT / "build" / "record" / "replay" / "Release" / f"{name}.exe",
+        REPO_ROOT / "build" / "record" / "Release" / f"{name}.exe",
+        REPO_ROOT / "build" / "renderer" / "Release" / f"{name}.exe",
     ]
 
     for c in candidates:
@@ -88,8 +93,20 @@ def run_pipeline(replay_bin, video_bin, record_dir, out_dir, generator, dll, lab
     p_video = subprocess.Popen(cmd_video, stdin=p_replay.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     p_replay.stdout.close()
 
+    # Drain p_replay.stderr asynchronously so pipe never fills (>64KB) and deadlocks p_video.
+    replay_stderr_chunks = []
+
+    def _drain_stderr():
+        assert p_replay.stderr is not None
+        replay_stderr_chunks.append(p_replay.stderr.read())
+
+    drain_t = threading.Thread(target=_drain_stderr, daemon=True)
+    drain_t.start()
+
     v_out, v_err = p_video.communicate()
-    r_out, r_err = p_replay.communicate()
+    p_replay.wait()
+    drain_t.join(timeout=2.0)
+    r_err = b"".join(replay_stderr_chunks)
 
     if p_replay.returncode != 0:
         print(f"[!] nr-replay error ({p_replay.returncode}):\n{r_err.decode(errors='replace')}", file=sys.stderr)
@@ -109,13 +126,15 @@ def main():
     parser.add_argument("--out", "-o", type=Path, default=Path("out/cmp"), help="Output directory")
 
     parser.add_argument("--generator", "-g", required=True,
-                        choices=("provider", "nvidia", "dlss", "dlssd", "ngx", "fsr", "ffx", "xess", "anr", "anr-sr", "anr-rr", "recorded"),
+                        choices=("provider", "nvidia", "dlss", "dlssd", "ngx", "fsr", "ffx", "xess",
+                                 "anr", "anr-fg", "anr-native", "anr-sr", "anr-rr", "recorded"),
                         help="First generator")
     parser.add_argument("--dll", type=Path, help="DLL path for first generator")
     parser.add_argument("--label", "-l", default="A", help="Label for first generator (e.g. 'ANR FG')")
 
     parser.add_argument("--b-generator", "-bg",
-                        choices=("provider", "nvidia", "dlss", "dlssd", "ngx", "fsr", "ffx", "xess", "anr", "anr-sr", "anr-rr", "recorded"),
+                        choices=("provider", "nvidia", "dlss", "dlssd", "ngx", "fsr", "ffx", "xess",
+                                 "anr", "anr-fg", "anr-native", "anr-sr", "anr-rr", "recorded"),
                         help="Second generator for comparison")
     parser.add_argument("--b-dll", type=Path, help="DLL path for second generator")
     parser.add_argument("--b-label", "-bl", default="B", help="Label for second generator (e.g. 'DLSS-G')")

@@ -2,6 +2,7 @@
 /.bazelrc.user
 
 # Build and analysis artifacts
+/build/
 *.part
 *.log
 out/

@@ -74,6 +74,7 @@ bool Open(const std::string& dir, Recording& r, std::string& error);
 struct DecodeScratch {
     std::vector<char> stored;
     std::vector<uint32_t> words;
+    std::vector<uint32_t> sizes;
     std::vector<uint64_t> block_at;
     std::vector<std::vector<std::vector<uint32_t>>> planes;  // per texture (Recording::textures' order), per channel
 };

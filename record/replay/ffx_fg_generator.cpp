@@ -224,6 +224,11 @@ public:
     }
 
     bool Create(const FgSetup& setup, ID3D12GraphicsCommandList*, std::string& error) override {
+        if (context_ && destroy_) {
+            void* ctx = context_;
+            ((PfnFfxDestroyContext)destroy_)(&ctx, nullptr);
+            context_ = nullptr;
+        }
         setup_ = setup;
 
         FfxCreateBackendDX12Desc backend = {};
@@ -262,7 +267,11 @@ public:
         if (((PfnFfxQuery)query_)(&context_, &version.header) == 0 && version.versionName)
             version_ = version.versionName;
 
-        QueryPerformanceFrequency((LARGE_INTEGER*)&qpc_freq_);
+        qpc_freq_ = 0;
+        if (setup.recording && setup.recording->meta.is_object())
+            qpc_freq_ = setup.recording->meta.value("qpc_frequency", 0ll);
+        if (qpc_freq_ <= 0)
+            QueryPerformanceFrequency((LARGE_INTEGER*)&qpc_freq_);
         last_qpc_ = 0;
 
         return true;
@@ -326,7 +335,7 @@ public:
         prep.jitterOffset = {call.jitter[0], call.jitter[1]};
         prep.motionVectorScale = {call.motion_scale[0], call.motion_scale[1]};
         float dt = 16.666f;
-        if (call.qpc > 0 && last_qpc_ > 0 && call.qpc > last_qpc_ && qpc_freq_ > 0) {
+        if (!(frame.reset || call.reset) && call.qpc > 0 && last_qpc_ > 0 && call.qpc > last_qpc_ && qpc_freq_ > 0) {
             dt = (float)((double)(call.qpc - last_qpc_) * 1000.0 / (double)qpc_freq_);
             dt = std::clamp(dt, 1.0f, 100.0f);
         }

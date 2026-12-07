@@ -11,7 +11,7 @@ if (-not (Test-Path $PyScript)) {
 # Run with pythonw if available for windowed (no console) experience, else python
 $PythonW = Get-Command "pythonw.exe" -ErrorAction SilentlyContinue
 if ($PythonW) {
-    Start-Process $PythonW.Source -ArgumentList @($PyScript)
+    Start-Process $PythonW.Source -ArgumentList @("`"$PyScript`"")
 } else {
     python $PyScript
 }

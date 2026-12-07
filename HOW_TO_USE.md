@@ -209,11 +209,17 @@ python tools/nr_compare.py --record "<path_to_capture>" --generator anr --label 
 
 ### Hardware-Accelerated Video Export (nr_export)
 
-Convert raw capture sequences into high-bitrate MP4 videos for sharing:
+Convert replayed `.nrraw` frames into high-bitrate MP4/MKV videos for sharing (requires `replay.json` + `.nrraw` frames generated with `--raw`):
 
 ```bat
-python tools/nr_export.py --input "<path_to_capture>" --codec hevc --preset quality --out "comparison.mp4"
+python tools/nr_export.py --in-dir "<path_to_replay_output>" --codec hevc --quality high --out "comparison.mp4"
 ```
+
+> [!TIP]
+> To run the full pipeline using ANR's native optical-flow Frame Generation (`anr` / `anr-native`) without needing external DLLs:
+> ```bat
+> python tools/nr_compare.py --record "<path_to_capture>" --generator anr --label "ANR FG" --b-generator recorded --b-label "Real" --view
+> ```
 
 - Automatically queries and uses your GPU's dedicated hardware encoder:
   - **NVIDIA**: `hevc_nvenc` / `av1_nvenc`
@@ -259,8 +265,8 @@ If you want to compile the native C++ libraries and executables yourself:
 
 ### Using CMake (Recommended on Windows with Visual Studio 2022)
 ```bat
-# Configure
-cmake -B build -G "Visual Studio 17 2022" -A x64
+# Configure (enable optional replay & capture DLL targets on Windows)
+cmake -B build -G "Visual Studio 17 2022" -A x64 -DANR_BUILD_REPLAY=ON -DANR_BUILD_CAPTURE=ON
 
 # Build Release binaries
 cmake --build build --config Release
@@ -299,3 +305,4 @@ Binaries will be placed in `build/bin/Release/` or `bazel-bin/`.
 - [tools/nr_metrics.py](file:///c:/Users/ramko/Downloads/hmm/ANR/tools/nr_metrics.py) — Mathematical benchmark evaluator (PSNR, SSIM)
 - [record/anr_sr_upscaler.cpp](file:///c:/Users/ramko/Downloads/hmm/ANR/record/anr_sr_upscaler.cpp) — Core ANR SR Super Resolution engine
 - [record/anr_rr_denoiser.cpp](file:///c:/Users/ramko/Downloads/hmm/ANR/record/anr_rr_denoiser.cpp) — Core ANR RR Ray Reconstruction neural denoiser
+- [record/replay/anr_fg_generator.cpp](file:///c:/Users/ramko/Downloads/hmm/ANR/record/replay/anr_fg_generator.cpp) — Core ANR FG Native Optical-Flow Frame Generation engine

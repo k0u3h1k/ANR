@@ -220,6 +220,12 @@ int Run(const Options& o, nlohmann::json& report, std::string& error) {
     ComPtr<ID3D12Fence> fence;
     uint64_t fence_value = 0;
     HANDLE event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    struct EventGuard {
+        HANDLE h;
+        ~EventGuard() {
+            if (h) CloseHandle(h);
+        }
+    } event_guard{event};
     std::string gpu;
     std::unique_ptr<SrGenerator> generator;
     nlohmann::json described;

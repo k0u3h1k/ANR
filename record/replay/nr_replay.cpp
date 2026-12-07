@@ -35,6 +35,7 @@
 #include <nlohmann/json.hpp>
 
 #include "record/reader.h"
+#include "record/replay/anr_fg_generator.h"
 #include "record/replay/frames.h"
 #include "record/replay/generator.h"
 #include "record/replay/replay_io.h"
@@ -51,7 +52,7 @@ using replay::StreamWriter;
 namespace {
 
 constexpr const char* USAGE =
-    "usage: nr-replay --record DIR --out DIR --generator anr|provider|nvidia|fsr|ffx|xess [--dll PATH] [--label TEXT]\n"
+    "usage: nr-replay --record DIR --out DIR --generator anr|anr-native|provider|nvidia|fsr|ffx|xess [--dll PATH] [--label TEXT]\n"
     "                 [--frames A:B] [--multiplier M] [--mode interleaved|generated] [--raw] [--stream PATH|-]\n"
     "                 [--ngx-log]\n";
 
@@ -99,14 +100,12 @@ bool Parse(int argc, char** argv, Options& o, std::string& error) {
             return false;
         }
     }
-    if (o.generator == "anr" || o.generator == "anr-fg") {
-        if (o.dll.empty()) {
+    if (o.generator == "anr" || o.generator == "anr-fg" || o.generator == "anr-native") {
+        if (o.dll.empty() && o.generator != "anr-native") {
+            // Only probe real external ANR FG provider packages (never nr-record's capture bypass stub).
             for (const char* candidate : {
-                "nvngx_dlssg.dll",
-                "record/capture/nvngx_dlssg.dll",
-                "build/bin/nvngx_dlssg.dll",
                 "OptiScaler/custom/Apex Neural Rendering FG/dlssg/nvngx_dlssg.dll",
-                "OptiScaler/custom/nr-record/dlssg/nvngx_dlssg.dll"
+                "Apex Neural Rendering FG/dlssg/nvngx_dlssg.dll"
             }) {
                 std::error_code ec;
                 if (std::filesystem::is_regular_file(candidate, ec)) {
@@ -116,10 +115,11 @@ bool Parse(int argc, char** argv, Options& o, std::string& error) {
             }
         }
         if (o.label.empty())
-            o.label = "Apex Neural Rendering FG (ANR FG)";
+            o.label = o.dll.empty() ? "Apex Neural Rendering (ANR FG Native)" : "Apex Neural Rendering FG (ANR FG)";
     }
-    if (o.record.empty() || o.out.empty() || o.generator.empty() || o.dll.empty()) {
-        error = "--record, --out, --generator and --dll are needed";
+    const bool built_in = (o.generator == "anr" || o.generator == "anr-fg" || o.generator == "anr-native");
+    if (o.record.empty() || o.out.empty() || o.generator.empty() || (o.dll.empty() && !built_in)) {
+        error = "--record, --out, --generator and (except for anr) --dll are needed";
         return false;
     }
     if (!o.raw && o.stream.empty()) {
@@ -300,6 +300,12 @@ int Run(const Options& o, nlohmann::json& report, std::string& error) {
     device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
     uint64_t fence_value = 0;
     HANDLE event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    struct EventGuard {
+        HANDLE h;
+        ~EventGuard() {
+            if (h) CloseHandle(h);
+        }
+    } event_guard{event};
     auto submit = [&]() -> bool {
         if (FAILED(list->Close()))
             return false;
@@ -439,10 +445,12 @@ int Run(const Options& o, nlohmann::json& report, std::string& error) {
         generator = replay::MakeFfxFgGenerator(o.dll, o.label, error);
     } else if (o.generator == "xess" || o.generator == "xefg") {
         generator = replay::MakeXessFgGenerator(o.dll, o.label, error);
+    } else if (o.generator == "anr-native" || ((o.generator == "anr" || o.generator == "anr-fg") && o.dll.empty())) {
+        generator = replay::MakeAnrFgGenerator(o.label, error);
     } else if (o.generator == "provider" || o.generator == "nvidia" || o.generator == "anr" || o.generator == "anr-fg") {
         generator = replay::MakeNgxGenerator(o.generator == "nvidia" ? "nvidia" : "provider", o.dll, o.label, o.ngx_log, error);
     } else {
-        error = "--generator must be anr, provider, nvidia, fsr, ffx, or xess";
+        error = "--generator must be anr, anr-native, provider, nvidia, fsr, ffx, or xess";
     }
     if (!generator)
         return 1;

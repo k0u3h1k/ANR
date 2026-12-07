@@ -20,9 +20,18 @@ FfxApiResource Resource(ID3D12Resource* r, uint32_t state) {
 
 FfxUpscaler::~FfxUpscaler() {
     Release();
+    if (module_) {
+        FreeLibrary(module_);
+        module_ = nullptr;
+    }
 }
 
 bool FfxUpscaler::Load(const std::wstring& dll, std::string& error) {
+    Release();
+    if (module_) {
+        FreeLibrary(module_);
+        module_ = nullptr;
+    }
     module_ = LoadLibraryExW(dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!module_) {
         error = "cannot load the FidelityFX DLL (error " + std::to_string(GetLastError()) + ")";
@@ -41,6 +50,7 @@ bool FfxUpscaler::Load(const std::wstring& dll, std::string& error) {
 
 bool FfxUpscaler::Create(ID3D12Device* device, uint32_t render_width, uint32_t render_height, uint32_t output_width,
                          uint32_t output_height, const SrCall& call, std::string& error) {
+    Release();
     ffxCreateBackendDX12Desc backend = {};
     backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
     backend.device = device;
@@ -76,6 +86,10 @@ bool FfxUpscaler::Dispatch(ID3D12GraphicsCommandList* list, const UpscaleTexture
                            std::string& error) {
     if (!context_) {
         error = "no FidelityFX context";
+        return false;
+    }
+    if (!list || !t.color || !t.output) {
+        error = "missing color or output texture for FidelityFX upscaler";
         return false;
     }
     ffxDispatchDescUpscale d = {};

@@ -112,28 +112,48 @@ std::string Trim(const std::string& s) {
     return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
 }
 
+std::string Lower(std::string s) {
+    for (char& c : s)
+        c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+bool IsTrue(const std::string& s) {
+    const std::string v = Lower(s);
+    return v == "1" || v == "true" || v == "on" || v == "yes";
+}
+
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty())
+        return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    if (n <= 0)
+        return std::wstring(s.begin(), s.end());
+    std::wstring w(n - 1, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
+    return w;
+}
+
 // Low-latency frame pacing & hardware flip metering (Reflex / Anti-Lag emulator):
 // limits GPU command queue buildup and eliminates input lag spikes without starving
-// CPU threads under Linux / Proton.
+// CPU threads under Linux / Proton or locking fast scene transitions to stale slow intervals.
 struct LatencyPacer {
     LARGE_INTEGER freq = {};
     LARGE_INTEGER last_tick = {};
-    bool initialized = false;
+    std::once_flag init_once;
     std::mutex pace_mutex;
 
-    // Rolling history of recent frame intervals for hardware flip metering (16 frames)
+    // Rolling history of recent unpaced work intervals for hardware flip metering (16 frames)
     static constexpr size_t HISTORY_CAP = 16;
     double intervals[HISTORY_CAP] = {};
     size_t history_idx = 0;
     size_t history_count = 0;
 
     void Init() {
-        std::lock_guard<std::mutex> lock(pace_mutex);
-        if (!initialized) {
+        std::call_once(init_once, [&] {
             QueryPerformanceFrequency(&freq);
             QueryPerformanceCounter(&last_tick);
-            initialized = true;
-        }
+        });
     }
 
     void Pace(unsigned target_fps, bool flip_metering) {
@@ -142,10 +162,10 @@ struct LatencyPacer {
             return;
         LARGE_INTEGER now;
         QueryPerformanceCounter(&now);
-        double elapsed_sec = (double)(now.QuadPart - last_tick.QuadPart) / (double)freq.QuadPart;
+        const double work_sec = (double)(now.QuadPart - last_tick.QuadPart) / (double)freq.QuadPart;
 
-        if (flip_metering && elapsed_sec > 0.0005 && elapsed_sec < 0.2) {
-            intervals[history_idx % HISTORY_CAP] = elapsed_sec;
+        if (flip_metering && work_sec > 0.0005 && work_sec < 0.2) {
+            intervals[history_idx % HISTORY_CAP] = work_sec;
             history_idx++;
             if (history_count < HISTORY_CAP)
                 history_count++;
@@ -159,11 +179,13 @@ struct LatencyPacer {
             double sorted[HISTORY_CAP];
             std::memcpy(sorted, intervals, history_count * sizeof(double));
             std::sort(sorted, sorted + history_count);
-            const double median_interval = sorted[history_count / 2];
-            // Align pace interval to 98% of display cadence to prevent queue latency buildup
-            target_interval_sec = std::clamp(median_interval * 0.98, 0.002, 0.0333);
+            // Use lower quartile (25th percentile) with 96% factor so transitions to lighter scenes
+            // accelerate immediately while steady VSync cadences remain tear/jitter-free.
+            const double p25_interval = sorted[history_count / 4];
+            target_interval_sec = std::clamp(p25_interval * 0.96, 0.002, 0.0333);
         }
 
+        double elapsed_sec = work_sec;
         if (elapsed_sec < target_interval_sec) {
             const double wait_sec = target_interval_sec - elapsed_sec;
             // Anti-starvation fix for Linux/Proton (Issue #56):
@@ -195,7 +217,7 @@ void ReadSettings() {
         const size_t eq = line.find('=');
         if (eq == std::string::npos)
             continue;
-        const std::string key = Trim(line.substr(0, eq));
+        const std::string key = Lower(Trim(line.substr(0, eq)));
         std::string value = Trim(line.substr(eq + 1));
         // A value in quotes, as paths often are (record_dir = "D:\\Recordings"): the quotes are not part of it.
         if (value.size() >= 2 && (value.front() == '"' || value.front() == '\'') && value.back() == value.front())
@@ -205,8 +227,8 @@ void ReadSettings() {
             else if (key == "capture_key") g_settings.capture_key = KeyCode(value, VK_F9);
             else if (key == "capture_frames") g_settings.capture_frames = std::max(1u, (unsigned)std::stoul(value));
             else if (key == "record_dir") g_settings.record_dir = value;
-            else if (key == "record_mode") g_settings.record_mode = value == "generated" ? "generated" : "interleaved";
-            else if (key == "record_present") g_settings.record_bypass = value != "keep";
+            else if (key == "record_mode") g_settings.record_mode = Lower(value) == "generated" ? "generated" : "interleaved";
+            else if (key == "record_present") g_settings.record_bypass = Lower(value) != "keep";
             else if (key == "record_ring") g_settings.record_ring = (unsigned)std::stoul(value);
             else if (key == "record_threads") g_settings.record_threads = (unsigned)std::stoul(value);
             else if (key == "record_queue_mb") g_settings.record_queue_mb = std::max(64u, (unsigned)std::stoul(value));
@@ -216,11 +238,12 @@ void ReadSettings() {
             else if (key == "forward") g_settings.forward = value;
             else if (key == "nvidia_dlssg") g_settings.nvidia_dlssg = value;
             else if (key == "max_generated") g_settings.max_generated = std::clamp((unsigned)std::stoul(value), 1u, 5u);
-            else if (key == "low_latency" || key == "reflex" || key == "anti_lag") g_settings.low_latency = value == "1" || value == "true" || value == "on";
+            else if (key == "low_latency" || key == "reflex" || key == "anti_lag") g_settings.low_latency = IsTrue(value);
             else if (key == "low_latency_target_fps" || key == "target_fps") g_settings.low_latency_target_fps = (unsigned)std::stoul(value);
-            else if (key == "flip_metering" || key == "hardware_flip_metering") g_settings.flip_metering = value == "1" || value == "true" || value == "on";
-            else if (key == "disable_ui" || key == "no_ui") g_settings.disable_ui = value == "1" || value == "true" || value == "on";
-            else if (key == "stabilize_translucency" || key == "anti_ghosting") g_settings.stabilize_translucency = value == "1" || value == "true" || value == "on";
+            else if (key == "flip_metering" || key == "hardware_flip_metering") g_settings.flip_metering = IsTrue(value);
+            else if (key == "disable_ui" || key == "no_ui") g_settings.disable_ui = IsTrue(value);
+            else if (key == "stabilize_translucency" || key == "anti_ghosting") g_settings.stabilize_translucency = IsTrue(value);
+            else if (key == "record_output" || key == "nvidia_dlss" || key == "ffx_dll" || key == "xess_dll") {}
             else Log("nr_record.ini: unknown key %s", key.c_str());
         } catch (...) {
             Log("nr_record.ini: %s = %s is not a valid value", key.c_str(), value.c_str());
@@ -228,20 +251,20 @@ void ReadSettings() {
     }
     // Environment variable overrides
     const char* env_ll = std::getenv("ANR_LOW_LATENCY");
-    if (env_ll && (std::string(env_ll) == "1" || std::string(env_ll) == "true" || std::string(env_ll) == "on"))
+    if (env_ll && IsTrue(env_ll))
         g_settings.low_latency = true;
     const char* env_fps = std::getenv("ANR_TARGET_FPS");
     if (env_fps) {
         try { g_settings.low_latency_target_fps = (unsigned)std::stoul(env_fps); } catch (...) {}
     }
     const char* env_flip = std::getenv("ANR_FLIP_METERING");
-    if (env_flip && (std::string(env_flip) == "1" || std::string(env_flip) == "true" || std::string(env_flip) == "on"))
+    if (env_flip && IsTrue(env_flip))
         g_settings.flip_metering = true;
     const char* env_ui = std::getenv("ANR_DISABLE_UI");
-    if (env_ui && (std::string(env_ui) == "1" || std::string(env_ui) == "true" || std::string(env_ui) == "on"))
+    if (env_ui && IsTrue(env_ui))
         g_settings.disable_ui = true;
     const char* env_trans = std::getenv("ANR_STABILIZE_TRANSLUCENCY");
-    if (env_trans && (std::string(env_trans) == "1" || std::string(env_trans) == "true" || std::string(env_trans) == "on"))
+    if (env_trans && IsTrue(env_trans))
         g_settings.stabilize_translucency = true;
 }
 
@@ -420,14 +443,17 @@ bool StartCore(Forward& fw, bool vulkan) {
     folders.clear();
     pointers.clear();
     if (!g_settings.nvidia_dlssg.empty()) {
-        const std::string folder = g_settings.nvidia_dlssg.substr(0, g_settings.nvidia_dlssg.find_last_of("\\/"));
-        folders.push_back(std::wstring(folder.begin(), folder.end()));
+        const size_t slash = g_settings.nvidia_dlssg.find_last_of("\\/");
+        if (slash != std::string::npos)
+            folders.push_back(Utf8ToWide(g_settings.nvidia_dlssg.substr(0, slash)));
     }
     char exe[MAX_PATH] = {};
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
     std::string exe_dir = exe;
-    exe_dir = exe_dir.substr(0, exe_dir.find_last_of("\\/"));
-    folders.push_back(std::wstring(exe_dir.begin(), exe_dir.end()));
+    const size_t slash = exe_dir.find_last_of("\\/");
+    if (slash != std::string::npos)
+        exe_dir = exe_dir.substr(0, slash);
+    folders.push_back(Utf8ToWide(exe_dir));
     for (const std::wstring& f : folders)
         pointers.push_back(f.c_str());
     NVSDK_NGX_FeatureCommonInfo common = {};
@@ -487,7 +513,7 @@ Forward& LoadForward() {
         std::string path = g_settings.forward;
         if (path.size() < 2 || (path[1] != ':' && path[0] != '\\' && path[0] != '/'))
             path = g_dir + "\\" + path;
-        const std::wstring wide(path.begin(), path.end());
+        const std::wstring wide = Utf8ToWide(path);
         g_forward.module = LoadLibraryExW(wide.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
         if (!g_forward.module) {
             Log("forward: %s did not load (error %lu); the generated slots are bypassed", path.c_str(),

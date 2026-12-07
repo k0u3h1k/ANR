@@ -23,9 +23,18 @@ using VersionFn = xess_result_t (*)(xess_version_t*);
 
 XessUpscaler::~XessUpscaler() {
     Release();
+    if (module_) {
+        FreeLibrary(module_);
+        module_ = nullptr;
+    }
 }
 
 bool XessUpscaler::Load(const std::wstring& dll, std::string& error) {
+    Release();
+    if (module_) {
+        FreeLibrary(module_);
+        module_ = nullptr;
+    }
     module_ = LoadLibraryExW(dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!module_) {
         error = "cannot load libxess.dll (error " + std::to_string(GetLastError()) + ")";
@@ -49,6 +58,7 @@ bool XessUpscaler::Load(const std::wstring& dll, std::string& error) {
 bool XessUpscaler::Create(ID3D12Device* device, uint32_t render_width, uint32_t render_height, uint32_t output_width,
                           uint32_t output_height, const SrCall& c, bool exposure_texture, bool responsive_mask,
                           std::string& error) {
+    Release();
     xess_context_handle_t context = nullptr;
     xess_result_t r = ((CreateFn)create_)(device, &context);
     if (r != XESS_RESULT_SUCCESS) {
@@ -97,6 +107,10 @@ bool XessUpscaler::Dispatch(ID3D12GraphicsCommandList* list, const UpscaleTextur
                             std::string& error) {
     if (!context_) {
         error = "no XeSS context";
+        return false;
+    }
+    if (!list || !t.color || !t.output) {
+        error = "missing color or output texture for XeSS upscaler";
         return false;
     }
     auto context = (xess_context_handle_t)context_;

@@ -87,12 +87,14 @@ if(WIN32 AND ANR_BUILD_REPLAY)
         record/replay/ngx_generator.cpp
         record/replay/ffx_fg_generator.cpp
         record/replay/xess_fg_generator.cpp
+        record/replay/anr_fg_generator.cpp
         record/replay/sr_replay.cpp
         record/replay/sr_generators.cpp
         record/replay/anr_sr_generator.cpp
         record/anr_sr_upscaler.cpp
         record/replay/anr_rr_generator.cpp
         record/anr_rr_denoiser.cpp
+        record/anr_compute.cpp
         record/ffx_upscaler.cpp
         record/xess_upscaler.cpp
     )
@@ -129,6 +131,7 @@ if(WIN32 AND ANR_BUILD_CAPTURE)
         record/capture/sr_capture.cpp
         record/recorder.cpp
         record/d3d12_packer.cpp
+        record/anr_compute.cpp
         record/anr_sr_upscaler.cpp
         record/anr_rr_denoiser.cpp
         record/ffx_upscaler.cpp
@@ -145,20 +148,21 @@ if(WIN32 AND ANR_BUILD_CAPTURE)
 endif()
 
 # Compiler warnings and optimizations
-if(MSVC)
-    target_compile_options(nr-record PRIVATE /W4 /O2 /permissive-)
-    target_compile_options(nr-video PRIVATE /W4 /O2 /permissive-)
-    if(TARGET nr-replay)
-        target_compile_options(nr-replay PRIVATE /W4 /O2 /permissive-)
+set(ANR_CXX_TARGETS anr_format anr_reader nr-record nr-video anr_frames)
+foreach(t nr-replay nvngx_dlssg nr_record_sr)
+    if(TARGET ${t})
+        list(APPEND ANR_CXX_TARGETS ${t})
     endif()
-else()
-    # x86-64-v2 / SSE4.2 baseline: prevents 0xC000001D illegal instruction crashes on older CPUs (Issue #63)
-    target_compile_options(nr-record PRIVATE -Wall -Wextra -O3 -msse4.2)
-    target_compile_options(nr-video PRIVATE -Wall -Wextra -O3 -msse4.2)
-    if(TARGET nr-replay)
-        target_compile_options(nr-replay PRIVATE -Wall -Wextra -O3 -msse4.2)
+endforeach()
+
+foreach(t ${ANR_CXX_TARGETS})
+    if(MSVC)
+        target_compile_options(${t} PRIVATE /W4 /O2 /permissive-)
+    else()
+        # x86-64-v2 / SSE4.2 baseline: prevents 0xC000001D illegal instruction crashes on older CPUs (Issue #63)
+        target_compile_options(${t} PRIVATE -Wall -Wextra -O3 -msse4.2)
     endif()
-endif()
+endforeach()
 
 # Installation
 install(TARGETS nr-record nr-video DESTINATION bin)

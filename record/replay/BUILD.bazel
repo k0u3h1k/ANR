@@ -25,6 +25,8 @@ cc_library(
 cc_binary(
     name = "nr-replay",
     srcs = [
+        "anr_fg_generator.cpp",
+        "anr_fg_generator.h",
         "ffx_fg_generator.cpp",
         "ffx_fg_generator.h",
         "generator.h",
@@ -52,6 +54,7 @@ cc_binary(
     deps = [
         ":frames",
         ":ngx_common",
+        "//record:anr_compute",
         "//record:anr_sr_upscaler",
         "//record:anr_rr_denoiser",
         "//record:ffx_upscaler",

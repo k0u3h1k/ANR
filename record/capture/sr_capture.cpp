@@ -109,6 +109,28 @@ std::string Trim(const std::string& s) {
     return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
 }
 
+std::string Lower(std::string s) {
+    for (char& c : s)
+        c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+bool IsFalse(const std::string& s) {
+    const std::string v = Lower(s);
+    return v == "0" || v == "false" || v == "off" || v == "no";
+}
+
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty())
+        return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    if (n <= 0)
+        return std::wstring(s.begin(), s.end());
+    std::wstring w(n - 1, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
+    return w;
+}
+
 // A path from nr_record.ini: absolute, or relative to this DLL's folder.
 std::string Resolve(const std::string& path) {
     if (path.size() >= 2 && (path[1] == ':' || path[0] == '\\' || path[0] == '/'))
@@ -124,7 +146,7 @@ void ReadSettings() {
         const size_t eq = line.find('=');
         if (eq == std::string::npos)
             continue;
-        const std::string key = Trim(line.substr(0, eq));
+        const std::string key = Lower(Trim(line.substr(0, eq)));
         std::string value = Trim(line.substr(eq + 1));
         // A value in quotes, as paths often are (record_dir = "D:\\Recordings"): the quotes are not part of it.
         if (value.size() >= 2 && (value.front() == '"' || value.front() == '\'') && value.back() == value.front())
@@ -134,7 +156,7 @@ void ReadSettings() {
             else if (key == "capture_key") g_settings.capture_key = KeyCode(value, VK_F9);
             else if (key == "capture_frames") g_settings.capture_frames = std::max(1u, (unsigned)std::stoul(value));
             else if (key == "record_dir") g_settings.record_dir = value;
-            else if (key == "record_output") g_settings.record_output = value != "0" && value != "false";
+            else if (key == "record_output") g_settings.record_output = !IsFalse(value);
             else if (key == "record_ring") g_settings.record_ring = (unsigned)std::stoul(value);
             else if (key == "record_threads") g_settings.record_threads = (unsigned)std::stoul(value);
             else if (key == "record_queue_mb") g_settings.record_queue_mb = std::max(64u, (unsigned)std::stoul(value));
@@ -147,7 +169,10 @@ void ReadSettings() {
             else if (key == "xess_dll") g_settings.xess_dll = value;
             // The frame generation DLL's keys, for one nr_record.ini in both folders.
             else if (key == "record_mode" || key == "record_present" || key == "nvidia_dlssg" ||
-                     key == "max_generated") {}
+                     key == "max_generated" || key == "low_latency" || key == "reflex" || key == "anti_lag" ||
+                     key == "low_latency_target_fps" || key == "target_fps" || key == "flip_metering" ||
+                     key == "hardware_flip_metering" || key == "disable_ui" || key == "no_ui" ||
+                     key == "stabilize_translucency" || key == "anti_ghosting") {}
             else Log("nr_record.ini: unknown key %s", key.c_str());
         } catch (...) {
             Log("nr_record.ini: %s = %s is not a valid value", key.c_str(), value.c_str());
@@ -262,12 +287,13 @@ std::string IniUpscaler() {
         std::ifstream ini(folder + "\\OptiScaler.ini");
         std::string line;
         while (std::getline(ini, line)) {
-            line = Trim(line);
-            if (line.rfind("Dx12Upscaler", 0) != 0 || line.find('=') == std::string::npos)
+            line = Trim(line.substr(0, line.find_first_of(";#")));
+            const size_t eq = line.find('=');
+            if (eq == std::string::npos)
                 continue;
-            std::string v = Trim(line.substr(line.find('=') + 1));
-            for (char& c : v)
-                c = (char)std::tolower((unsigned char)c);
+            if (Lower(Trim(line.substr(0, eq))) != "dx12upscaler")
+                continue;
+            const std::string v = Lower(Trim(line.substr(eq + 1)));
             if (v == "dlss")
                 return "nvidia";
             if (v == "xess")
@@ -286,7 +312,7 @@ std::string IniUpscaler() {
 
 // What upscales a feature (README.md "SR and RR": forward).
 std::string ForwardKind(bool rr) {
-    std::string kind = g_settings.forward;
+    std::string kind = Lower(g_settings.forward);
     if (kind != "auto")
         return kind;
     if (rr)
@@ -300,7 +326,8 @@ std::string ForwardKind(bool rr) {
 // The NGX forward: NVIDIA's core, or forward's DLL where forward is a path. Loaded once.
 Forward& LoadForward() {
     std::call_once(g_forward_once, [] {
-        const std::string& kind = g_settings.forward;
+        const std::string& raw_kind = g_settings.forward;
+        const std::string kind = Lower(raw_kind);
         const bool path = !kind.empty() && kind != "auto" && kind != "nvidia" && kind != "ffx" && kind != "xess" &&
                           kind != "anr" && kind != "anr-sr" && kind != "anr-rr" && kind != "none";
         HMODULE m = nullptr;
@@ -312,8 +339,8 @@ Forward& LoadForward() {
             }
             g_forward.nvidia = true;
         } else {
-            const std::string file = Resolve(kind);
-            m = LoadLibraryExA(file.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+            const std::string file = Resolve(raw_kind);
+            m = LoadLibraryExW(Utf8ToWide(file).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
             if (!m) {
                 Log("forward: %s did not load (error %lu)", file.c_str(), GetLastError());
                 return;
@@ -370,10 +397,8 @@ bool StartForward(Forward& fw) {
 // Init's search paths for the forward, with nvidia_dlss's folder and the game's.
 void KeepPaths(const NVSDK_NGX_FeatureCommonInfo* info) {
     g_paths.clear();
-    if (!g_settings.nvidia_dlss.empty()) {
-        const std::string folder = Resolve(g_settings.nvidia_dlss);
-        g_paths.emplace_back(folder.begin(), folder.end());
-    }
+    if (!g_settings.nvidia_dlss.empty())
+        g_paths.push_back(Utf8ToWide(Resolve(g_settings.nvidia_dlss)));
     if (info && info->PathListInfo.Path)
         for (unsigned i = 0; i < info->PathListInfo.Length; i++)
             if (info->PathListInfo.Path[i])
@@ -381,8 +406,10 @@ void KeepPaths(const NVSDK_NGX_FeatureCommonInfo* info) {
     char exe[MAX_PATH] = {};
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
     std::string exe_dir = exe;
-    exe_dir = exe_dir.substr(0, exe_dir.find_last_of("\\/"));
-    g_paths.emplace_back(exe_dir.begin(), exe_dir.end());
+    const size_t slash = exe_dir.find_last_of("\\/");
+    if (slash != std::string::npos)
+        exe_dir = exe_dir.substr(0, slash);
+    g_paths.push_back(Utf8ToWide(exe_dir));
     g_path_pointers.clear();
     for (const std::wstring& p : g_paths)
         g_path_pointers.push_back(p.c_str());
@@ -644,7 +671,10 @@ record::SrCall CallOf(const Feature& f, const NVSDK_NGX_Parameter* p) {
     c.motion_low_res = c.create_flags & 2;
     c.motion_jittered = c.create_flags & 4;
     c.depth_inverted = c.create_flags & 8;
+    c.sharpening = c.create_flags & 32;
     c.auto_exposure = c.create_flags & 64;
+    c.quality = Get<unsigned>(p, "PerfQualityValue",
+                              f.create.value("PerfQualityValue", nlohmann::json::object()).value("u", 0u));
     c.reset = Get<unsigned>(p, "Reset", 0) != 0;
     c.jitter[0] = Get<float>(p, "Jitter.Offset.X", 0);
     c.jitter[1] = Get<float>(p, "Jitter.Offset.Y", 0);
@@ -657,11 +687,24 @@ record::SrCall CallOf(const Feature& f, const NVSDK_NGX_Parameter* p) {
     c.output_size[0] = f.out_width;
     c.output_size[1] = f.out_height;
     c.pre_exposure = Get<float>(p, "DLSS.Pre.Exposure", 1);
+    c.exposure_scale = Get<float>(p, "DLSS.Exposure.Scale", 1);
     c.sharpness = Get<float>(p, "Sharpness", 0);
     c.near_plane = Get<float>(p, "FSR.cameraNear", 0);
     c.far_plane = Get<float>(p, "FSR.cameraFar", 0);
     c.fov = Get<float>(p, "FSR.cameraFovAngleVertical", 0);
     c.frame_time_ms = Get<float>(p, "FrameTimeDeltaInMsec", Get<float>(p, "FSR.frameTimeDelta", 0));
+    c.color_base[0] = Get<unsigned>(p, "DLSS.Input.Color.Subrect.Base.X", 0);
+    c.color_base[1] = Get<unsigned>(p, "DLSS.Input.Color.Subrect.Base.Y", 0);
+    c.depth_base[0] = Get<unsigned>(p, "DLSS.Input.Depth.Subrect.Base.X", 0);
+    c.depth_base[1] = Get<unsigned>(p, "DLSS.Input.Depth.Subrect.Base.Y", 0);
+    c.motion_base[0] = Get<unsigned>(p, "DLSS.Input.MV.Subrect.Base.X", 0);
+    c.motion_base[1] = Get<unsigned>(p, "DLSS.Input.MV.Subrect.Base.Y", 0);
+    c.output_base[0] = Get<unsigned>(p, "DLSS.Output.Subrect.Base.X", 0);
+    c.output_base[1] = Get<unsigned>(p, "DLSS.Output.Subrect.Base.Y", 0);
+    c.denoise_mode = Get<unsigned>(p, "DLSS.Denoise.Mode",
+                                   f.create.value("DLSS.Denoise.Mode", nlohmann::json::object()).value("u", 0u));
+    c.roughness_mode = Get<unsigned>(p, "DLSS.Roughness.Mode",
+                                     f.create.value("DLSS.Roughness.Mode", nlohmann::json::object()).value("u", 0u));
     return c;
 }
 
@@ -690,9 +733,8 @@ std::string FindDll(const std::string& setting, std::initializer_list<const char
 // under a name of ours in %TEMP%\nr-record. A FidelityFX loader still loads its providers under AMD's names, so only
 // single-DLL FSR (amd_fidelityfx_dx12.dll, FSR 3.1) works inside OptiScaler.
 std::string PrivateCopy(const std::string& file) {
-    std::string name = file.substr(file.find_last_of("\\/") + 1);
-    for (char& c : name)
-        c = (char)std::tolower((unsigned char)c);
+    const size_t slash = file.find_last_of("\\/");
+    std::string name = Lower(slash == std::string::npos ? file : file.substr(slash + 1));
     if (name.rfind("amd_fidelityfx", 0) != 0 && name != "libxess.dll")
         return file;
     if (name.find("loader") != std::string::npos || name.find("upscaler") != std::string::npos)
@@ -794,7 +836,7 @@ bool EvaluateUpscaler(Feature& f, ID3D12GraphicsCommandList* list, const NVSDK_N
         const std::string dll = PrivateCopy(xess ? FindDll(g_settings.xess_dll, {"libxess.dll"})
                                                  : FindDll(g_settings.ffx_dll, {"nr_record_ffx_dx12.dll",
                                                                                 "amd_fidelityfx_dx12.dll"}));
-        const std::wstring wide(dll.begin(), dll.end());
+        const std::wstring wide = Utf8ToWide(dll);
         bool ok;
         std::string version;
         if (xess) {
@@ -889,6 +931,45 @@ __declspec(dllexport) NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_Shutdown1(ID3D
 
 __declspec(dllexport) NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_Shutdown() {
     return NVSDK_NGX_D3D12_Shutdown1(nullptr);
+}
+
+__declspec(dllexport) NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_GetScratchBufferSize(NVSDK_NGX_Feature,
+                                                                                       const NVSDK_NGX_Parameter*,
+                                                                                       size_t* size) {
+    return Guarded("GetScratchBufferSize", [&] {
+        Init();
+        if (size)
+            *size = 0;
+        return NVSDK_NGX_Result_Success;
+    });
+}
+
+__declspec(dllexport) NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_GetFeatureRequirements(
+    IDXGIAdapter*, const NVSDK_NGX_FeatureDiscoveryInfo*, NVSDK_NGX_FeatureRequirement* out) {
+    return Guarded("GetFeatureRequirements", [&] {
+        Init();
+        if (out) {
+            std::memset(out, 0, sizeof(*out));
+            out->FeatureSupported = NVSDK_NGX_FeatureSupportResult_Supported;
+        }
+        return NVSDK_NGX_Result_Success;
+    });
+}
+
+__declspec(dllexport) NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_PopulateParameters_Impl(NVSDK_NGX_Parameter* p) {
+    return Guarded("PopulateParameters_Impl", [&] {
+        Init();
+        if (!p)
+            return NVSDK_NGX_Result_FAIL_InvalidParameter;
+        p->Set(NVSDK_NGX_Parameter_SuperSampling_Available, 1);
+        p->Set(NVSDK_NGX_Parameter_SuperSamplingDenoising_Available, 1);
+        p->Set(NVSDK_NGX_Parameter_SuperSampling_FeatureInitResult, (int)NVSDK_NGX_Result_Success);
+        p->Set("SuperSamplingDenoising.FeatureInitResult", (int)NVSDK_NGX_Result_Success);
+        p->Set(NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver, 0);
+        p->Set(NVSDK_NGX_Parameter_SuperSampling_MinDriverVersionMajor, 0);
+        p->Set(NVSDK_NGX_Parameter_SuperSampling_MinDriverVersionMinor, 0);
+        return NVSDK_NGX_Result_Success;
+    });
 }
 
 __declspec(dllexport) NVSDK_NGX_Result NVSDK_CONV NVSDK_NGX_D3D12_CreateFeature(ID3D12GraphicsCommandList* list,
